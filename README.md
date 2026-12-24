@@ -1,0 +1,124 @@
+# wavefield
+
+**Procedural ocean, river and caustic water surface simulator** — a CPU-only renderer that turns directional Gerstner swells and Phillips-spectrum FFT wave fields into cinematic water: Fresnel sky reflections, deep-water absorption with turquoise subsurface scattering through crests, sun and moon specular glitter paths, breaking-crest foam and spray, refracted underwater caustics, and expanding raindrop ripples. Every animation is periodic in time, so loops are seamless. Includes a local dark-mode web UI, `wavefield studio`.
+
+![wavefield demo montage cycling through the six water presets](docs/demo.gif)
+
+---
+
+## Proof Sheet
+
+All six curated water presets.
+
+![wavefield proof sheet: six procedural water surfaces in a 3x2 grid](docs/proof-sheet.png)
+
+---
+
+## Presets
+
+| # | Preset | Look |
+| --- | --- | --- |
+| 01 | `pacific-swell` | Deep indigo open-ocean swell with sunlit turquoise crests and whitecap foam |
+| 02 | `golden-harbor` | Calm sunset harbor with a shimmering amber and gold specular glitter path |
+| 03 | `moonlit-sea` | Midnight silver moonlight path across rolling dark swells |
+| 04 | `emerald-caustics` | Top-down crystal-clear shallow lagoon with refracted light caustics on the sandy floor |
+| 05 | `rain-pond` | Tranquil dark pond with expanding concentric raindrop ripples and soft reflections |
+| 06 | `storm-gale` | Steep choppy North Atlantic storm waves with spray and foam streaks |
+
+## How it renders
+
+- **Waves**: a cascade of directional Gerstner components (analytic height, slope and Jacobian) plus tileable Tessendorf-style spectral FFT fields for wind detail and capillary micro-detail, sampled with periodic bicubic interpolation. Frequencies are quantised to the loop length, so frame *N* meets frame 0 exactly.
+- **Optics**: Schlick Fresnel with water's F0 ≈ 0.02, sky-dome reflection along the mirrored view ray, absorption-based body colour, view- and light-dependent subsurface scattering on crests, GGX sun specular with resolved microfacet glitter, and a reflected sun/moon disc.
+- **Foam & spray**: breaking potential from crest height, slope and Jacobian folding, thresholded against wind-stretched turbulent noise for lacy whitecaps, streaks and spindrift; airborne spray haze in storms.
+- **Caustics**: sunlight refracted through the lagoon surface (Snell's law) and splatted onto the sandy floor, so focusing produces the bright caustic network.
+- **Rain**: concentric ripple rings from drops with randomised impact times, echoed across the loop boundary for seamless looping.
+- **Finish**: bloom, ACES filmic tonemapping, vignette, saturation and fine film grain.
+- **Pure CPU**: NumPy + Pillow for pixels, ffmpeg for GIF/MP4 encoding. No GPU, no network.
+
+## Installation
+
+```bash
+pip install -e .
+# with dev tools (pytest, ruff):
+pip install -e ".[dev]"
+```
+
+Requires Python 3.11+. Install `ffmpeg` on `PATH` for GIF and MP4 output.
+
+## Quick Start
+
+```bash
+# Still frame
+wavefield render -p pacific-swell -o swell.png --resolution 1920x1080
+
+# Seamless 6-second loop
+wavefield render -p golden-harbor -o harbor.mp4 --duration 6 --fps 24 --resolution 1920x1080
+wavefield render -p rain-pond -o pond.gif --resolution 640x360 --fps 15
+
+# Shape the sea
+wavefield render -p storm-gale -o gale.mp4 --wind 24 --swell 1.3 --choppiness 1.1 --sun-elevation 12
+
+# Proof sheet and demo montage
+wavefield sheet -o docs/proof-sheet.png
+wavefield demo -o docs/demo.gif
+
+# Interactive studio
+wavefield studio --open
+```
+
+## CLI Reference
+
+```
+wavefield render [-p PRESET] [-o OUTPUT] [-f png|gif|mp4] [--seed N]
+                 [--wind M/S] [--swell MULT] [--choppiness C]
+                 [--sun-elevation DEG] [--sun-azimuth DEG] [--foam AMOUNT]
+                 [--time SEC] [--duration SEC] [--fps FPS] [--resolution WxH]
+                 [--progress] [--json]
+wavefield sheet  [-o proof-sheet.png] [--cell-width PX] [--seed N] [--time SEC]
+wavefield demo   [-o demo.gif] [--width PX] [--fps N]
+wavefield studio [--host 127.0.0.1] [--port 8765] [--open]
+wavefield list
+```
+
+The output format is inferred from the extension (`.png`, `.gif`, `.mp4`) unless `-f` is given. `--time` picks the moment of a still; `--duration` is the loop length for animations.
+
+## Python API
+
+```python
+from wavefield import WaterScene, render_frame, to_uint8
+from wavefield.export import iter_frames, render_to_file
+from PIL import Image
+
+# One frame as float RGB in [0, 1]
+frame = render_frame("moonlit-sea", t=1.5, width=1280, height=720, seed=7)
+Image.fromarray(to_uint8(frame)).save("moon.png")
+
+# Reuse one scene for a seamless loop with overrides
+scene = WaterScene("storm-gale", seed=3, loop_seconds=4.0, wind_speed=22.0)
+for i in range(96):
+    img = scene.render(i / 24, 1280, 720)
+
+# Export directly
+render_to_file("lagoon.mp4", "emerald-caustics", width=1920, height=1080, duration=5, fps=24)
+```
+
+`WaterScene` accepts any `WaterPreset` field as a keyword override (`wind_speed`, `swell_amplitude`, `choppiness`, `sun_elevation_deg`, `foam`, `exposure`, …).
+
+## wavefield studio
+
+```bash
+wavefield studio --port 8765 --open
+```
+
+Opens a local dark-mode UI (stdlib `http.server`, bound to 127.0.0.1) with a preset picker, sliders for wind, swell, choppiness, sun elevation/azimuth and foam, a seed field, a timeline scrubber with play/pause preview, and PNG / GIF / MP4 export.
+
+## Development
+
+```bash
+ruff check .
+pytest
+```
+
+## License
+
+MIT © 2026 proofgauge
