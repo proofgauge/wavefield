@@ -29,7 +29,7 @@ def build_parser() -> argparse.ArgumentParser:
     r = sub.add_parser("render", help="render a still (PNG) or looping animation (GIF/MP4)")
     r.add_argument("-p", "--preset", default="pacific-swell", choices=PRESET_NAMES)
     r.add_argument("-o", "--output", default="water.png", help="output path (.png, .gif or .mp4)")
-    r.add_argument("-f", "--format", choices=("png", "gif", "mp4"), help="override format from extension")
+    r.add_argument("-f", "--format", choices=("png", "gif", "mp4"), help="format for a path without a recognised extension")
     r.add_argument("--seed", type=int, default=None)
     r.add_argument("--wind", type=float, default=None, help="wind speed in m/s (detail waves)")
     r.add_argument("--swell", type=float, default=None, help="swell amplitude multiplier (1 = preset)")
@@ -139,7 +139,7 @@ def main(argv: list[str] | None = None) -> int:
                 p = PRESETS[name]
                 print(f"  {name:<17} {p.description}")
             return 0
-    except (ValueError, FileNotFoundError, RuntimeError) as exc:
+    except (ValueError, OSError, RuntimeError) as exc:
         print(f"wavefield: error: {exc}", file=sys.stderr)
         return 2
     return 1

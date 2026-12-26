@@ -52,13 +52,18 @@ class WaterScene:
         self.seed = self.preset.seed if seed is None else int(seed)
         self.loop_seconds = float(loop_seconds)
         p = self.preset
+        if self.seed < 0:
+            raise ValueError("seed must be non-negative")
+        if not all(math.isfinite(value) for value in (p.wind_dir_deg, p.sun_elevation_deg, p.sun_azimuth_deg,
+                                                       p.foam, p.time_scale)):
+            raise ValueError("scene settings must be finite")
         self.sun = sun_direction(p.sun_azimuth_deg, p.sun_elevation_deg)
         self.swells = make_gerstner_waves(
             count=p.swell_count,
             wavelength=p.swell_wavelength,
             amplitude=p.swell_amplitude,
             steepness=p.choppiness,
-            wind_dir_deg=p.wind_dir_deg + 90.0 * 0 + 0.0,
+            wind_dir_deg=p.wind_dir_deg,
             spread_deg=p.swell_spread_deg,
             loop_seconds=loop_seconds,
             seed=self.seed + 1,
@@ -142,8 +147,19 @@ class WaterScene:
         g = eval_gerstner(self.swells, x, z, t)
         return self.surface(x - g.dx, z - g.dz, t)
 
+    def _height_xz(self, x: np.ndarray, z: np.ndarray, t: float) -> np.ndarray:
+        # The bisection needs just one Fourier channel. Interpolate the
+        # displacement derivatives only once at the final intersection.
+        g = eval_gerstner(self.swells, x, z, t)
+        x, z = x - g.dx, z - g.dz
+        height = eval_gerstner(self.swells, x, z, t).height
+        scale = self.preset.detail_amplitude / max(self.detail.slope_rms, 1e-6)
+        return height + self.detail.sample_height(x, z, t) * scale
+
     # ----------------------------------------------------------------- public
     def render(self, t: float, width: int, height: int) -> np.ndarray:
+        if not math.isfinite(t):
+            raise ValueError("time must be finite")
         t = (t * self.preset.time_scale) % self.loop_seconds
         if self.preset.mode == "topdown":
             if self.preset.name == "rain-pond":
@@ -159,7 +175,9 @@ class WaterScene:
         if p.saturation != 1.0:
             lum = (img * np.array([0.2126, 0.7152, 0.0722], np.float32)).sum(axis=-1, keepdims=True)
             img = np.clip(lum + (img - lum) * p.saturation, 0.0, 1.0)
-        img = film_grain(img, p.grain, self.seed + int(round(t * 24)))
+        grain_steps = max(1, round(self.loop_seconds * 24))
+        grain_index = round(t / self.loop_seconds * grain_steps) % grain_steps
+        img = film_grain(img, p.grain, self.seed + grain_index)
         return img
 
     # ------------------------------------------------------------------ ocean
@@ -206,12 +224,12 @@ class WaterScene:
         t_bot = (-hm - oy) / np.minimum(ddy, -1e-6)
         t0 = np.maximum(t_top, 0.0).astype(np.float32)
         t1 = np.maximum(t_bot, t0).astype(np.float32)
-        for _ in range(14):
+        for _ in range(18):
             tm = 0.5 * (t0 + t1)
             x = ox + tm * ddx
             z = oz + tm * ddz
             y = oy + tm * ddy
-            h = self.surface_xz(x, z, t)[0]
+            h = self._height_xz(x, z, t)
             above = y > h
             t0 = np.where(above, tm, t0)
             t1 = np.where(above, t1, tm)
@@ -287,7 +305,7 @@ class WaterScene:
         drift = t / self.loop_seconds
         g1 = self.sparkle_noise((x / 0.55 + drift).astype(np.float32), (z / 0.55).astype(np.float32))
         ca_, sa_ = math.cos(0.7), math.sin(0.7)
-        xr = (x * ca_ - z * sa_) / 0.37 - drift * 0.6
+        xr = (x * ca_ - z * sa_) / 0.37 - drift
         zr = (x * sa_ + z * ca_) / 0.37
         g2 = self.sparkle_noise(xr.astype(np.float32) + 0.31, zr.astype(np.float32) - 0.17)
         sh_ = g1 * 0.55 + g2 * 0.45
@@ -337,7 +355,7 @@ class WaterScene:
         stretch = 1.0 + 5.0 * p.foam_streaks
 
         def tex_at(scale, st, off, seed_shift):
-            uu = (u / scale / st - drift * 0.5 + off).astype(np.float32)
+            uu = (u / scale / st - drift + off).astype(np.float32)
             vv = (v / scale + off * 0.7).astype(np.float32)
             return uu, vv
 
@@ -367,7 +385,7 @@ class WaterScene:
         foam = foam * bubbles
 
         if p.foam_streaks > 0:
-            su = (u / 60.0 - drift * 0.3).astype(np.float32)
+            su = (u / 60.0 - drift).astype(np.float32)
             sv = (v / 5.0).astype(np.float32)
             sn = self.foam_noise(su, sv, 1.0)
             sn2 = self.foam_fine((u / 22.0 - drift).astype(np.float32), (v / 2.2).astype(np.float32), 1.0)
@@ -387,10 +405,14 @@ class WaterScene:
 
     def _spray(self, col, x, z, t, h, hn, dist, d, width):
         p = self.preset
-        rng_phase = t / self.loop_seconds * 2 * math.pi
+        # A periodic texture must traverse whole tiles during each loop.
+        phase = t / self.loop_seconds
+        fine_drift = phase * max(1, round(self.loop_seconds * 0.8))
+        broad_drift = phase * max(1, round(self.loop_seconds * 0.3))
+        rng_phase = phase * 2 * math.pi
         n = self.foam_fine(((x / 9.0) + np.sin(rng_phase) * 0.3).astype(np.float32),
-                           ((z / 9.0) - t * 0.8).astype(np.float32), 1.0)
-        n2 = self.foam_noise((x / 23.0).astype(np.float32), ((z / 23.0) - t * 0.3).astype(np.float32), 1.0)
+                           ((z / 9.0) - fine_drift).astype(np.float32), 1.0)
+        n2 = self.foam_noise((x / 23.0).astype(np.float32), ((z / 23.0) - broad_drift).astype(np.float32), 1.0)
         crest = smoothstep(0.7, 1.0, hn)
         mist = smoothstep(0.55, 0.85, n * 0.6 + n2 * 0.4) * (0.25 + 0.75 * crest)
         mist *= np.exp(-dist / 260.0)
