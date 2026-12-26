@@ -50,10 +50,14 @@ def _check_size(width: int, height: int) -> None:
         raise ValueError("resolution must be between 16x16 and 7680x4320")
 
 
-def frame_times(duration: float, fps: float) -> list[float]:
+def _sample_count(duration: float, fps: float) -> int:
     if duration <= 0 or fps <= 0 or not math.isfinite(duration * fps):
         raise ValueError("duration and fps must be positive")
-    n = max(1, int(round(duration * fps)))
+    return max(1, int(round(duration * fps)))
+
+
+def frame_times(duration: float, fps: float) -> list[float]:
+    n = _sample_count(duration, fps)
     return [duration * (i / n) for i in range(n)]
 
 
@@ -70,12 +74,13 @@ def iter_frames(
 ) -> Iterator[np.ndarray]:
     """Yield uint8 RGB frames of one seamlessly looping animation."""
     _check_size(width, height)
-    times = frame_times(duration, fps)
+    count = _sample_count(duration, fps)
     scene = WaterScene(preset, seed=seed, loop_seconds=duration, **overrides)
-    for i, t in enumerate(times):
+    for i in range(count):
+        t = duration * (i / count)
         yield to_uint8(scene.render(t, width, height))
         if progress is not None:
-            progress(i + 1, len(times))
+            progress(i + 1, count)
 
 
 def render_still(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
 
@@ -49,7 +50,10 @@ class WaterScene:
         if isinstance(preset, str):
             preset = get_preset(preset)
         self.preset = with_overrides(preset, **overrides)
-        self.seed = self.preset.seed if seed is None else int(seed)
+        seed = self.preset.seed if seed is None else seed
+        if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)):
+            raise ValueError("seed must be a non-negative integer")
+        self.seed = int(seed)
         self.loop_seconds = float(loop_seconds)
         p = self.preset
         if self.seed < 0:
@@ -57,6 +61,11 @@ class WaterScene:
         if not all(math.isfinite(value) for value in (p.wind_dir_deg, p.sun_elevation_deg, p.sun_azimuth_deg,
                                                        p.foam, p.time_scale)):
             raise ValueError("scene settings must be finite")
+        # Validate the deferred fields before starting an export.
+        if not math.isfinite(p.wind_speed) or p.wind_speed < 0:
+            raise ValueError("wind speed must be finite and non-negative")
+        if not math.isfinite(p.detail_tile) or p.detail_tile <= 0 or not math.isfinite(p.detail_choppy):
+            raise ValueError("detail tile must be finite and positive and choppiness finite")
         self.sun = sun_direction(p.sun_azimuth_deg, p.sun_elevation_deg)
         self.swells = make_gerstner_waves(
             count=p.swell_count,
@@ -69,35 +78,6 @@ class WaterScene:
             seed=self.seed + 1,
         )
         # wind_dir_deg is the azimuth the waves travel toward; preset directions are in world xz
-        self.detail = SpectralField(
-            size=256,
-            tile=p.detail_tile,
-            wind_speed=p.wind_speed,
-            wind_dir_deg=p.wind_dir_deg,
-            choppiness=p.detail_choppy,
-            loop_seconds=loop_seconds,
-            seed=self.seed + 2,
-        )
-        self.micro = SpectralField(
-            size=256,
-            tile=p.detail_tile * 0.21,
-            wind_speed=max(p.wind_speed * 0.6, 2.0),
-            wind_dir_deg=p.wind_dir_deg + 15.0,
-            choppiness=0.5,
-            loop_seconds=loop_seconds,
-            seed=self.seed + 3,
-            small_wave_cutoff=0.02,
-        )
-        self.lagoon_field = SpectralField(
-            size=512,
-            tile=30.0,
-            wind_speed=8.0,
-            wind_dir_deg=20.0,
-            choppiness=0.0,
-            loop_seconds=loop_seconds,
-            seed=self.seed + 3,
-            small_wave_cutoff=0.35,
-        )
         self.sky = Sky(
             zenith=p.sky_zenith,
             horizon=p.sky_horizon,
@@ -114,27 +94,70 @@ class WaterScene:
             stars=p.stars,
             seed=self.seed,
         )
-        # fine capillary field used only for sun/moon glitter pinpoints
-        self.sparkle_field = SpectralField(
-            size=256,
-            tile=p.detail_tile * 0.21 / 7.0 * 3.0,
-            wind_speed=max(p.wind_speed * 0.6, 2.0),
-            wind_dir_deg=p.wind_dir_deg + 40.0,
-            choppiness=0.5,
-            loop_seconds=loop_seconds,
-            seed=self.seed + 5,
-            small_wave_cutoff=0.005,
-        )
         self.sparkle_noise = TileableFBM(self.seed + 47, octaves=3, base_period=16, gain=0.6)
         self.foam_noise = TileableFBM(self.seed + 41, octaves=5, base_period=4, gain=0.55)
         self.foam_fine = TileableFBM(self.seed + 43, octaves=4, base_period=8, gain=0.5)
         self.max_height = p.swell_amplitude * 1.9 + p.detail_amplitude * 3.0 + 0.2
 
+    @cached_property
+    def detail(self) -> SpectralField:
+        p = self.preset
+        return SpectralField(
+            size=256,
+            tile=p.detail_tile,
+            wind_speed=p.wind_speed,
+            wind_dir_deg=p.wind_dir_deg,
+            choppiness=p.detail_choppy,
+            loop_seconds=self.loop_seconds,
+            seed=self.seed + 2,
+        )
+
+    @cached_property
+    def micro(self) -> SpectralField:
+        p = self.preset
+        return SpectralField(
+            size=256,
+            tile=p.detail_tile * 0.21,
+            wind_speed=max(p.wind_speed * 0.6, 2.0),
+            wind_dir_deg=p.wind_dir_deg + 15.0,
+            choppiness=0.5,
+            loop_seconds=self.loop_seconds,
+            seed=self.seed + 3,
+            small_wave_cutoff=0.02,
+        )
+
+    @cached_property
+    def lagoon_field(self) -> SpectralField:
+        return SpectralField(
+            size=512,
+            tile=30.0,
+            wind_speed=8.0,
+            wind_dir_deg=20.0,
+            choppiness=0.0,
+            loop_seconds=self.loop_seconds,
+            seed=self.seed + 3,
+            small_wave_cutoff=0.35,
+        )
+
+    @cached_property
+    def sparkle_field(self) -> SpectralField:
+        p = self.preset
+        return SpectralField(
+            size=256,
+            tile=p.detail_tile * 0.21 / 7.0 * 3.0,
+            wind_speed=max(p.wind_speed * 0.6, 2.0),
+            wind_dir_deg=p.wind_dir_deg + 40.0,
+            choppiness=0.5,
+            loop_seconds=self.loop_seconds,
+            seed=self.seed + 5,
+            small_wave_cutoff=0.005,
+        )
+
     # ------------------------------------------------------------------ waves
     def surface(self, x: np.ndarray, z: np.ndarray, t: float, detail: float = 1.0):
         p = self.preset
         g = eval_gerstner(self.swells, x, z, t)
-        d = self.detail.sample(x, z, t)
+        d = self.detail.sample_profile(x, z, t)
         ds = p.detail_amplitude / max(self.detail.slope_rms, 1e-6)
         h = g.height + d.height * ds
         sx = g.dhdx + d.dhdx * ds * detail
@@ -158,6 +181,8 @@ class WaterScene:
 
     # ----------------------------------------------------------------- public
     def render(self, t: float, width: int, height: int) -> np.ndarray:
+        if type(width) is not int or type(height) is not int or min(width, height) < 2:
+            raise ValueError("width and height must be at least two whole pixels")
         if not math.isfinite(t):
             raise ValueError("time must be finite")
         t = (t * self.preset.time_scale) % self.loop_seconds
@@ -244,7 +269,7 @@ class WaterScene:
         h, sx, sz, jac, gh = self.surface_xz(x, z, t)
         micro_fade = np.clip(1.0 - foot / 0.35, 0.0, 1.0)
         detail_fade = np.clip(1.0 - foot / 2.5, 0.15, 1.0)
-        m = self.micro.sample(x, z, t * 1.0)
+        m = self.micro.sample_profile(x, z, t)
         ms = p.micro_amplitude / max(self.micro.slope_rms, 1e-6) * 0.12
         sx = sx + m.dhdx * ms * micro_fade * micro_fade
         sz = sz + m.dhdz * ms * micro_fade * micro_fade
@@ -433,7 +458,7 @@ class WaterScene:
     def _lagoon_height(self, x, z, t):
         p = self.preset
         f = p.caustic_scale / 7.5
-        a = self.lagoon_field.sample(x / f, z / f, t)
+        a = self.lagoon_field.sample_profile(x / f, z / f, t)
         slope = 0.42
         return a.height * slope * f, a.dhdx * slope, a.dhdz * slope
 
@@ -606,7 +631,7 @@ class WaterScene:
                 hz += dwdr * rz / r
             # impact crown: small bright ring right after impact
         # gentle ambient drift
-        amb = self.micro.sample(x * 1.2, z * 1.2, t)
+        amb = self.micro.sample_profile(x * 1.2, z * 1.2, t)
         ascale = 0.05 / max(self.micro.slope_rms, 1e-6)
         hx += amb.dhdx * ascale
         hz += amb.dhdz * ascale

@@ -141,6 +141,21 @@ wavefield studio --port 8765 --open
 
 Opens a local dark-mode UI (stdlib `http.server`, bound to 127.0.0.1) with a preset picker, sliders for wind, swell, choppiness, sun elevation/azimuth and foam, a seed field, a timeline scrubber with play/pause preview, and PNG / GIF / MP4 export.
 
+## Reusing wave data
+
+`WaterScene` constructs only the Fourier fields needed by the selected
+view. A pond uses its small ripple field. A lagoon uses the larger caustic
+field. Reuse the scene across frames to avoid rebuilding those fields.
+For a custom water query, `field.sample_profile(x, z, t)` returns height,
+`dhdx` and `dhdz` with three inverse Fourier transforms. Use `field.sample`
+for horizontal displacement and the full Jacobian. Requesting full geometry
+after a profile at the same time recomputes the maps.
+
+Run `python -m pytest -q tests/test_spectral_resources.py` to compare the
+two samplers on odd and even grids, confirm field selection and check
+transform counts. Full-resolution image buffers and active wave fields
+still contribute to peak memory during rendering.
+
 ## Development
 
 ```bash

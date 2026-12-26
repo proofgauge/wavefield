@@ -114,6 +114,15 @@ def eval_gerstner(waves: list[GerstnerWave], x: np.ndarray, z: np.ndarray, t: fl
     return SurfaceSample(h, dx, dz, dhdx, dhdz, jac)
 
 
+@dataclass(frozen=True)
+class HeightProfile:
+    """Surface height and slopes, with no horizontal displacement calculation."""
+
+    height: np.ndarray
+    dhdx: np.ndarray
+    dhdz: np.ndarray
+
+
 class SpectralField:
     """Phillips-spectrum FFT ocean tile with analytic derivatives (periodic, looping)."""
 
@@ -178,17 +187,18 @@ class SpectralField:
         self._cache_t: float | None = None
         self._cache: dict[str, np.ndarray] = {}
         # normalise so the RMS slope is predictable across seeds
-        probe = self._maps(0.0)
+        probe = self._maps(0.0, profile_only=True)
         rms = float(np.sqrt(np.mean(probe["dhdx"] ** 2 + probe["dhdz"] ** 2)))
         self.slope_rms = rms
         self._norm = math.sqrt(amplitude) / rms if rms > 1e-9 else 1.0
         self._cache_t = None
+        self._cache.clear()
 
-    def _maps(self, t: float) -> dict[str, np.ndarray]:
+    def _maps(self, t: float, *, profile_only: bool = False) -> dict[str, np.ndarray]:
         if not math.isfinite(t):
             raise ValueError("time must be finite")
         t %= self.loop_seconds
-        if self._cache_t == t:
+        if self._cache_t == t and (profile_only or "dxx" in self._cache):
             return self._cache
         # NumPy's inverse transform uses +ikx. Negative temporal phase
         # carries a positive-k component toward increasing coordinates.
@@ -198,25 +208,26 @@ class SpectralField:
         height = np.real(np.fft.ifft2(h)) * n2
         dhdx = np.real(np.fft.ifft2(1j * self.kx * h)) * n2
         dhdz = np.real(np.fft.ifft2(1j * self.kz * h)) * n2
+        nrm = getattr(self, "_norm", 1.0)
+        maps = dict(height=height * nrm, dhdx=dhdx * nrm, dhdz=dhdz * nrm)
+        if profile_only:
+            self._cache, self._cache_t = maps, t
+            return maps
         lam = self.choppiness
         disp_x = np.real(np.fft.ifft2(1j * self.kx / self.k_safe * h)) * n2 * lam
         disp_z = np.real(np.fft.ifft2(1j * self.kz / self.k_safe * h)) * n2 * lam
         dxx = np.real(np.fft.ifft2(-self.kx * self.kx / self.k_safe * h)) * n2 * lam
         dzz = np.real(np.fft.ifft2(-self.kz * self.kz / self.k_safe * h)) * n2 * lam
         dxz = np.real(np.fft.ifft2(-self.kx * self.kz / self.k_safe * h)) * n2 * lam
-        nrm = getattr(self, "_norm", 1.0)
-        self._cache = dict(
-            height=height * nrm,
-            dhdx=dhdx * nrm,
-            dhdz=dhdz * nrm,
+        maps.update(
             disp_x=disp_x * nrm,
             disp_z=disp_z * nrm,
             dxx=dxx * nrm,
             dzz=dzz * nrm,
             dxz=dxz * nrm,
         )
-        self._cache_t = t
-        return self._cache
+        self._cache, self._cache_t = maps, t
+        return maps
 
     def _bilinear(self, m: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
         """Periodic bicubic (Catmull-Rom) sampling; C1 continuous, no lattice creases."""
@@ -254,7 +265,14 @@ class SpectralField:
     def sample_height(self, x: np.ndarray, z: np.ndarray, t: float) -> np.ndarray:
         """Sample height alone during camera-ray intersection searches."""
         texel = self.tile / self.size
-        return self._bilinear(self._maps(t)["height"], x / texel, z / texel)
+        return self._bilinear(self._maps(t, profile_only=True)["height"], x / texel, z / texel)
+
+    def sample_profile(self, x: np.ndarray, z: np.ndarray, t: float) -> HeightProfile:
+        """Sample only the height and slopes needed by the renderer."""
+        m = self._maps(t, profile_only=True)
+        texel = self.tile / self.size
+        u, v = x / texel, z / texel
+        return HeightProfile(*(self._bilinear(m[key], u, v) for key in ("height", "dhdx", "dhdz")))
 
     def sample(self, x: np.ndarray, z: np.ndarray, t: float, scale: float = 1.0) -> SurfaceSample:
         m = self._maps(t)
