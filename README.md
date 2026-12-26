@@ -166,3 +166,18 @@ pytest
 ## License
 
 MIT © 2026 proofgauge
+
+### Check keyboard access and preview sizing
+
+The check verifies form labels and confirms that the preview and controls fit at eight window widths, including 320 px.
+
+Start Studio on the loopback interface. With Node.js, Playwright and its Chromium
+browser installed for testing, run this command in another terminal from the
+repository root, substituting the local URL printed by Studio.
+
+```sh
+node tests/check-studio.cjs http://127.0.0.1:8000/
+```
+
+Set `STUDIO_BROWSER` to `firefox` or `webkit` to run the same test with the
+corresponding installed Playwright browser.
