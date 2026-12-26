@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import tempfile
 import threading
 import webbrowser
@@ -14,7 +15,7 @@ from urllib.parse import parse_qs, urlparse
 
 from PIL import Image
 
-from wavefield.export import render_still, render_to_file
+from wavefield.export import _check_size, render_still, render_to_file
 from wavefield.presets import PRESET_NAMES, PRESETS
 
 PREVIEW_W, PREVIEW_H = 960, 540
@@ -73,6 +74,16 @@ _STUDIO_HTML = r"""<!doctype html>
   .desc { margin:14px 4px 0; color:var(--muted); font-size:13px; }
   .status { margin-top:8px; font-size:12px; color:var(--accent2); min-height:16px; }
   @media (max-width: 980px) { main { grid-template-columns: 1fr; } .export { grid-template-columns: 1fr 1fr; } }
+
+:root { color-scheme: dark; }
+input:focus-visible, select:focus-visible, textarea:focus-visible,
+button:focus-visible, a:focus-visible {
+  outline: 3px solid #88dbff;
+  outline-offset: 2px;
+}
+@media (forced-colors: active) {
+  :focus-visible { outline-color: Highlight; }
+}
 </style>
 </head>
 <body>
@@ -85,15 +96,15 @@ _STUDIO_HTML = r"""<!doctype html>
     <h2>Presets</h2>
     <div class="plist" id="presets"></div>
     <h2>Waves &amp; light</h2>
-    <div class="control"><label>Wind speed <strong id="v_wind">—</strong></label><input type="range" id="wind" min="0" max="30" step="0.5"></div>
-    <div class="control"><label>Swell height <strong id="v_swell">1.00×</strong></label><input type="range" id="swell" min="0" max="2.5" step="0.05" value="1"></div>
-    <div class="control"><label>Choppiness <strong id="v_chop">—</strong></label><input type="range" id="chop" min="0" max="1.2" step="0.02"></div>
-    <div class="control"><label>Sun elevation <strong id="v_elev">—</strong></label><input type="range" id="elev" min="-8" max="85" step="0.5"></div>
-    <div class="control"><label>Sun azimuth <strong id="v_azim">—</strong></label><input type="range" id="azim" min="-180" max="180" step="1"></div>
-    <div class="control"><label>Foam <strong id="v_foam">—</strong></label><input type="range" id="foam" min="0" max="2" step="0.05"></div>
+    <div class="control"><label for="wind">Wind speed <strong id="v_wind">—</strong></label><input type="range" id="wind" min="0" max="30" step="0.5"></div>
+    <div class="control"><label for="swell">Swell height <strong id="v_swell">1.00×</strong></label><input type="range" id="swell" min="0" max="2.5" step="0.05" value="1"></div>
+    <div class="control"><label for="chop">Choppiness <strong id="v_chop">—</strong></label><input type="range" id="chop" min="0" max="1.2" step="0.01"></div>
+    <div class="control"><label for="elev">Sun elevation <strong id="v_elev">—</strong></label><input type="range" id="elev" min="-8" max="85" step="0.5"></div>
+    <div class="control"><label for="azim">Sun azimuth <strong id="v_azim">—</strong></label><input type="range" id="azim" min="-180" max="180" step="1"></div>
+    <div class="control"><label for="foam">Foam <strong id="v_foam">—</strong></label><input type="range" id="foam" min="0" max="2" step="0.05"></div>
     <div class="row2">
-      <div class="control"><label>Seed</label><input type="number" id="seed" value="7" step="1"></div>
-      <div class="control"><label>&nbsp;</label><button class="btn" id="reset" style="width:100%">Reset preset</button></div>
+      <div class="control"><label for="seed">Seed</label><input type="number" id="seed" value="7" step="1"></div>
+      <div class="control"><span aria-hidden="true">&nbsp;</span><button class="btn" id="reset" style="width:100%">Reset preset</button></div>
     </div>
   </aside>
   <section>
@@ -104,14 +115,14 @@ _STUDIO_HTML = r"""<!doctype html>
     </div>
     <div class="panel transport">
       <button class="btn" id="play">▶ Play</button>
-      <input type="range" id="time" min="0" max="6" step="0.05" value="0">
+      <input type="range" id="time" aria-label="Preview time in seconds" min="0" max="6" step="0.05" value="0">
       <span class="time" id="tlabel">0.00 / 6.00 s</span>
     </div>
     <div class="panel export">
-      <div class="control"><label>Format</label><select id="fmt"><option value="mp4">MP4 (H.264)</option><option value="gif">GIF loop</option><option value="png">PNG still</option></select></div>
-      <div class="control"><label>Resolution</label><select id="res"><option>640x360</option><option selected>1280x720</option><option>1920x1080</option><option>1080x1920</option><option>1080x1080</option></select></div>
-      <div class="control"><label>Duration (s)</label><input type="number" id="dur" value="6" min="0.5" max="30" step="0.5"></div>
-      <div class="control"><label>FPS</label><input type="number" id="fps" value="24" min="1" max="60" step="1"></div>
+      <div class="control"><label for="fmt">Format</label><select id="fmt"><option value="mp4">MP4 (H.264)</option><option value="gif">GIF loop</option><option value="png">PNG still</option></select></div>
+      <div class="control"><label for="res">Resolution</label><select id="res"><option>640x360</option><option selected>1280x720</option><option>1920x1080</option><option>1080x1920</option><option>1080x1080</option></select></div>
+      <div class="control"><label for="dur">Duration (s)</label><input type="number" id="dur" value="6" min="0.5" max="30" step="0.5"></div>
+      <div class="control"><label for="fps">FPS</label><input type="number" id="fps" value="24" min="1" max="60" step="1"></div>
       <button class="btn primary" id="export">Export</button>
     </div>
     <p class="desc" id="desc"></p>
@@ -124,7 +135,7 @@ const $ = (id) => document.getElementById(id);
 
 function params() {
   const q = new URLSearchParams({ preset, seed: $("seed").value || "7", duration: $("dur").value || "6",
-    time: $("time").value, wind: $("wind").value, swell: $("swell").value, chop: $("chop").value,
+    resolution: $("res").value, time: $("time").value, wind: $("wind").value, swell: $("swell").value, chop: $("chop").value,
     elev: $("elev").value, azim: $("azim").value, foam: $("foam").value });
   return q;
 }
@@ -138,7 +149,7 @@ function refresh() {
   if (playing) q.set("small", "1");
   const img = new Image();
   img.onload = () => {
-    if (mine <= token) $("view").src = img.src;
+    if (mine === token && (!dirty || playing)) $("view").src = img.src;
     pending = false; $("busy").classList.remove("on");
     if (dirty) { dirty = false; refresh(); }
   };
@@ -185,6 +196,7 @@ async function boot() {
 
 ["wind", "swell", "chop", "elev", "azim", "foam"].forEach((id) => $(id).addEventListener("input", () => { labels(); refresh(); }));
 $("seed").addEventListener("change", refresh);
+$("res").addEventListener("change", refresh);
 $("time").addEventListener("input", refresh);
 $("dur").addEventListener("change", () => { $("time").max = $("dur").value; refresh(); });
 $("reset").onclick = () => selectPreset(preset);
@@ -212,8 +224,9 @@ $("export").onclick = async () => {
     const blob = await res.blob();
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = "wavefield-" + preset + "." + body.format;
+    a.download = "wavefield-" + body.preset + "." + body.format;
     a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
     $("status").textContent = "exported " + a.download;
   } catch (e) {
     $("status").textContent = "export failed: " + e.message;
@@ -239,7 +252,10 @@ def _float(q: dict, key: str) -> float | None:
     v = v[0] if isinstance(v, list) else v
     if v in ("", "null", "None"):
         return None
-    return float(v)
+    x = float(v)
+    if not math.isfinite(x):
+        raise ValueError(f"{key} must be finite")
+    return x
 
 
 def parse_request(q: dict) -> tuple[str, dict, dict]:
@@ -298,9 +314,22 @@ def meta() -> dict:
     }
 
 
+def _resolution(q: dict, limit: int | None = None) -> tuple[int, int]:
+    parts = _one(q, "resolution", "1280x720").lower().split("x")
+    if len(parts) != 2:
+        raise ValueError("resolution must look like 1280x720")
+    w, h = map(int, parts)
+    _check_size(w, h)
+    if limit and max(w, h) > limit:
+        factor = limit / max(w, h)
+        w, h = round(w * factor), round(h * factor)
+        _check_size(w, h)
+    return w, h
+
+
 def render_preview_png(q: dict) -> bytes:
     preset, ov, s = parse_request(q)
-    w, h = (480, 270) if s["small"] else (PREVIEW_W, PREVIEW_H)
+    w, h = _resolution(q, 480 if s["small"] else PREVIEW_W)
     img = render_still(preset, width=w, height=h, time=s["time"], seed=s["seed"],
                        loop_seconds=s["duration"], **ov)
     buf = io.BytesIO()
@@ -313,12 +342,7 @@ def export_bytes(body: dict) -> tuple[bytes, str, str]:
     fmt = str(body.get("format", "mp4"))
     if fmt not in ("png", "gif", "mp4"):
         raise ValueError(f"unknown export format {fmt!r}")
-    res = str(body.get("resolution", "1280x720")).lower().split("x")
-    if len(res) != 2:
-        raise ValueError("resolution must look like 1280x720")
-    width, height = int(res[0]), int(res[1])
-    if fmt == "gif":
-        width, height = min(width, 960), min(height, 960)
+    width, height = _resolution(body, 960 if fmt == "gif" else None)
     q = {k: str(v) for k, v in body.items()}
     preset, ov, s = parse_request(q)
     with tempfile.TemporaryDirectory(prefix="wavefield-studio-") as tmp:

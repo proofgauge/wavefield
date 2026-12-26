@@ -1,7 +1,7 @@
 """Directional Gerstner swells and Tessendorf-style spectral wave fields.
 
-All fields are periodic in space and in the loop duration, so animations loop
-seamlessly and the spectral field can be sampled anywhere in the world plane.
+The Fourier tile repeats in space. Both wave models quantise angular frequencies
+to whole cycles of the requested animation period.
 """
 
 from __future__ import annotations
@@ -48,9 +48,15 @@ def make_gerstner_waves(
     amplitude_ratio: float = 0.62,
 ) -> list[GerstnerWave]:
     """A cascade of directional Gerstner components with loop-quantised frequencies."""
+    if not math.isfinite(loop_seconds) or loop_seconds <= 0:
+        raise ValueError("loop_seconds must be positive and finite")
+    if not math.isfinite(wavelength) or wavelength <= 0 or not 0 < wavelength_ratio <= 1:
+        raise ValueError("a positive wavelength and wavelength ratio up to one are required")
+    if not all(math.isfinite(x) and x >= 0 for x in (amplitude, amplitude_ratio, steepness)):
+        raise ValueError("amplitude, amplitude ratio and steepness must be finite and non-negative")
     rng = np.random.default_rng(seed)
     waves: list[GerstnerWave] = []
-    base = 2.0 * math.pi / max(loop_seconds, 1e-3)
+    base = 2.0 * math.pi / loop_seconds
     for i in range(count):
         wl = wavelength * wavelength_ratio**i
         amp = amplitude * amplitude_ratio**i
@@ -73,6 +79,11 @@ def make_gerstner_waves(
 
 
 def eval_gerstner(waves: list[GerstnerWave], x: np.ndarray, z: np.ndarray, t: float) -> SurfaceSample:
+    if not math.isfinite(t):
+        raise ValueError("time must be finite")
+    x, z = np.broadcast_arrays(x, z)
+    dtype = np.result_type(x, z, np.float32)
+    x, z = x.astype(dtype, copy=False), z.astype(dtype, copy=False)
     h = np.zeros_like(x)
     dx = np.zeros_like(x)
     dz = np.zeros_like(x)
@@ -84,13 +95,15 @@ def eval_gerstner(waves: list[GerstnerWave], x: np.ndarray, z: np.ndarray, t: fl
     for w in waves:
         k = 2.0 * math.pi / w.wavelength
         dirx, dirz = w.direction
-        theta = k * (dirx * x + dirz * z) - w.omega * t + w.phase
+        theta = k * (dirx * x + dirz * z) + math.remainder(w.phase - w.omega * t, math.tau)
         s = np.sin(theta)
         c = np.cos(theta)
         h += w.amplitude * s
         qa = w.steepness * w.amplitude
-        dx -= qa * dirx * c
-        dz -= qa * dirz * c
+        # h = A sin(theta), so +q A cos(theta) compresses crests.
+        # Its horizontal derivative is the negative term in J below.
+        dx += qa * dirx * c
+        dz += qa * dirz * c
         dhdx += w.amplitude * k * dirx * c
         dhdz += w.amplitude * k * dirz * c
         qka_s = w.steepness * w.amplitude * k * s
@@ -99,6 +112,15 @@ def eval_gerstner(waves: list[GerstnerWave], x: np.ndarray, z: np.ndarray, t: fl
         jxz -= qka_s * dirx * dirz
     jac = jxx * jzz - jxz * jxz
     return SurfaceSample(h, dx, dz, dhdx, dhdz, jac)
+
+
+@dataclass(frozen=True)
+class HeightProfile:
+    """Surface height and slopes, with no horizontal displacement calculation."""
+
+    height: np.ndarray
+    dhdx: np.ndarray
+    dhdz: np.ndarray
 
 
 class SpectralField:
@@ -118,7 +140,16 @@ class SpectralField:
         small_wave_cutoff: float = 0.15,
         directional_power: float = 2.0,
     ):
+        if not isinstance(size, int) or size < 2:
+            raise ValueError("size must be an integer of at least 2")
+        if not all(math.isfinite(x) and x > 0 for x in (tile, loop_seconds)):
+            raise ValueError("tile and loop_seconds must be positive and finite")
+        if not all(math.isfinite(x) and x >= 0 for x in (wind_speed, amplitude, small_wave_cutoff, directional_power)):
+            raise ValueError("spectral parameters must be finite and non-negative")
+        if not math.isfinite(wind_dir_deg) or not math.isfinite(choppiness):
+            raise ValueError("wind direction and choppiness must be finite")
         self.size = size
+        self.loop_seconds = loop_seconds
         self.tile = tile
         self.choppiness = choppiness
         rng = np.random.default_rng(seed)
@@ -130,7 +161,15 @@ class SpectralField:
         L = wind_speed * wind_speed / G
         wx, wz = math.cos(math.radians(wind_dir_deg)), math.sin(math.radians(wind_dir_deg))
         kdotw = (kx * wx + kz * wz) / k_safe
-        phillips = amplitude * np.exp(-1.0 / (k_safe * L) ** 2) / k_safe**4 * np.abs(kdotw) ** directional_power
+        if L == 0.0:
+            phillips = np.zeros_like(k)
+        else:
+            phillips = amplitude * np.exp(-1.0 / (k_safe * L) ** 2) / k_safe**4 * np.abs(kdotw) ** directional_power
+        # Even grids have unpaired Nyquist modes. Suppress those rows and
+        # columns so odd spectral derivatives retain Hermitian symmetry.
+        if size % 2 == 0:
+            phillips[size // 2, :] = 0
+            phillips[:, size // 2] = 0
         phillips *= np.exp(-(k_safe * small_wave_cutoff) ** 2)
         phillips[k == 0.0] = 0.0
         # damp waves travelling against the wind
@@ -142,48 +181,53 @@ class SpectralField:
         self.h0_conj_neg = np.conj(np.roll(np.flip(self.h0, axis=(0, 1)), shift=(1, 1), axis=(0, 1)))
 
         omega = np.sqrt(G * k)
-        base = 2.0 * math.pi / max(loop_seconds, 1e-3)
+        base = 2.0 * math.pi / loop_seconds
         self.omega = np.round(omega / base) * base
         self.kx, self.kz, self.k_safe = kx, kz, k_safe
         self._cache_t: float | None = None
         self._cache: dict[str, np.ndarray] = {}
         # normalise so the RMS slope is predictable across seeds
-        probe = self._maps(0.0)
+        probe = self._maps(0.0, profile_only=True)
         rms = float(np.sqrt(np.mean(probe["dhdx"] ** 2 + probe["dhdz"] ** 2)))
         self.slope_rms = rms
-        self._norm = 1.0 / rms if rms > 1e-9 else 1.0
+        self._norm = math.sqrt(amplitude) / rms if rms > 1e-9 else 1.0
         self._cache_t = None
+        self._cache.clear()
 
-    def _maps(self, t: float) -> dict[str, np.ndarray]:
-        if self._cache_t == t:
+    def _maps(self, t: float, *, profile_only: bool = False) -> dict[str, np.ndarray]:
+        if not math.isfinite(t):
+            raise ValueError("time must be finite")
+        t %= self.loop_seconds
+        if self._cache_t == t and (profile_only or "dxx" in self._cache):
             return self._cache
-        phase = np.exp(1j * self.omega * t)
+        # NumPy's inverse transform uses +ikx. Negative temporal phase
+        # carries a positive-k component toward increasing coordinates.
+        phase = np.exp(-1j * self.omega * t)
         h = self.h0 * phase + self.h0_conj_neg * np.conj(phase)
         n2 = self.size * self.size
         height = np.real(np.fft.ifft2(h)) * n2
         dhdx = np.real(np.fft.ifft2(1j * self.kx * h)) * n2
         dhdz = np.real(np.fft.ifft2(1j * self.kz * h)) * n2
-        lam = self.choppiness
-        disp_x = np.real(np.fft.ifft2(-1j * self.kx / self.k_safe * h)) * n2 * lam
-        disp_z = np.real(np.fft.ifft2(-1j * self.kz / self.k_safe * h)) * n2 * lam
-        dxx = np.real(np.fft.ifft2(self.kx * self.kx / self.k_safe * h)) * n2 * lam
-        dzz = np.real(np.fft.ifft2(self.kz * self.kz / self.k_safe * h)) * n2 * lam
-        dxz = np.real(np.fft.ifft2(self.kx * self.kz / self.k_safe * h)) * n2 * lam
         nrm = getattr(self, "_norm", 1.0)
-        self._cache = dict(
-            height=height * nrm,
-            dhdx=dhdx * nrm,
-            dhdz=dhdz * nrm,
+        maps = dict(height=height * nrm, dhdx=dhdx * nrm, dhdz=dhdz * nrm)
+        if profile_only:
+            self._cache, self._cache_t = maps, t
+            return maps
+        lam = self.choppiness
+        disp_x = np.real(np.fft.ifft2(1j * self.kx / self.k_safe * h)) * n2 * lam
+        disp_z = np.real(np.fft.ifft2(1j * self.kz / self.k_safe * h)) * n2 * lam
+        dxx = np.real(np.fft.ifft2(-self.kx * self.kx / self.k_safe * h)) * n2 * lam
+        dzz = np.real(np.fft.ifft2(-self.kz * self.kz / self.k_safe * h)) * n2 * lam
+        dxz = np.real(np.fft.ifft2(-self.kx * self.kz / self.k_safe * h)) * n2 * lam
+        maps.update(
             disp_x=disp_x * nrm,
             disp_z=disp_z * nrm,
             dxx=dxx * nrm,
             dzz=dzz * nrm,
             dxz=dxz * nrm,
         )
-        c = self._cache
-        c["jac"] = (1.0 + c["dxx"]) * (1.0 + c["dzz"]) - c["dxz"] ** 2
-        self._cache_t = t
-        return self._cache
+        self._cache, self._cache_t = maps, t
+        return maps
 
     def _bilinear(self, m: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
         """Periodic bicubic (Catmull-Rom) sampling; C1 continuous, no lattice creases."""
@@ -218,17 +262,36 @@ class SpectralField:
             out += wy[j] * row
         return out
 
+    def sample_height(self, x: np.ndarray, z: np.ndarray, t: float) -> np.ndarray:
+        """Sample height alone during camera-ray intersection searches."""
+        texel = self.tile / self.size
+        return self._bilinear(self._maps(t, profile_only=True)["height"], x / texel, z / texel)
+
+    def sample_profile(self, x: np.ndarray, z: np.ndarray, t: float) -> HeightProfile:
+        """Sample only the height and slopes needed by the renderer."""
+        m = self._maps(t, profile_only=True)
+        texel = self.tile / self.size
+        u, v = x / texel, z / texel
+        return HeightProfile(*(self._bilinear(m[key], u, v) for key in ("height", "dhdx", "dhdz")))
+
     def sample(self, x: np.ndarray, z: np.ndarray, t: float, scale: float = 1.0) -> SurfaceSample:
         m = self._maps(t)
         texel = self.tile / self.size
         u = x / texel
         v = z / texel
+        if not math.isfinite(scale):
+            raise ValueError("scale must be finite")
         s = scale
+        # det(I + s D) contains an s² term. Interpolate each derivative
+        # before taking the determinant at the requested displacement scale.
+        xx = self._bilinear(m["dxx"], u, v) * s
+        zz = self._bilinear(m["dzz"], u, v) * s
+        xz = self._bilinear(m["dxz"], u, v) * s
         return SurfaceSample(
             height=self._bilinear(m["height"], u, v) * s,
             dx=self._bilinear(m["disp_x"], u, v) * s,
             dz=self._bilinear(m["disp_z"], u, v) * s,
             dhdx=self._bilinear(m["dhdx"], u, v) * s,
             dhdz=self._bilinear(m["dhdz"], u, v) * s,
-            jacobian=1.0 + (self._bilinear(m["jac"], u, v) - 1.0) * min(s, 3.0),
+            jacobian=(1 + xx) * (1 + zz) - xz**2,
         )

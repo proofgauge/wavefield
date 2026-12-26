@@ -27,7 +27,7 @@ All six curated water presets.
 
 ## How it renders
 
-- **Waves**: a cascade of directional Gerstner components (analytic height, slope and Jacobian) plus tileable Tessendorf-style spectral FFT fields for wind detail and capillary micro-detail, sampled with periodic bicubic interpolation. Frequencies are quantised to the loop length, so frame *N* meets frame 0 exactly.
+- **Waves**: a cascade of directional Gerstner components (analytic height, slope and Jacobian) plus tileable Tessendorf-style spectral FFT fields for wind detail and capillary micro-detail, sampled with periodic bicubic interpolation. Frequencies are quantised to the loop length. Foam, spray and glitter textures cross whole tiles per loop.
 - **Optics**: Schlick Fresnel with water's F0 ≈ 0.02, sky-dome reflection along the mirrored view ray, absorption-based body colour, view- and light-dependent subsurface scattering on crests, GGX sun specular with resolved microfacet glitter, and a reflected sun/moon disc.
 - **Foam & spray**: breaking potential from crest height, slope and Jacobian folding, thresholded against wind-stretched turbulent noise for lacy whitecaps, streaks and spindrift; airborne spray haze in storms.
 - **Caustics**: sunlight refracted through the lagoon surface (Snell's law) and splatted onto the sandy floor, so focusing produces the bright caustic network.
@@ -104,6 +104,35 @@ render_to_file("lagoon.mp4", "emerald-caustics", width=1920, height=1080, durati
 
 `WaterScene` accepts any `WaterPreset` field as a keyword override (`wind_speed`, `swell_amplitude`, `choppiness`, `sun_elevation_deg`, `foam`, `exposure`, …).
 
+## Checking wave direction and crest compression
+
+Coordinates are in metres and time in seconds. The direction angle is measured from +x toward +z and denotes travel **toward** that heading. For a single Gerstner wave with phase θ, the height is A sin θ and the displacement along the heading is q A cos θ. At the crest the projected area contracts by a factor of 1 − q A k. The signed horizontal Jacobian tracks that compression.
+
+```python
+import math
+import numpy as np
+from wavefield.waves import GerstnerWave, eval_gerstner
+
+wave = GerstnerWave((1, 0), 2 * math.pi, 0.4, 0.5, math.pi / 2, 1)
+
+def sample(x):
+    return eval_gerstner([wave], np.array([x]), np.zeros(1), 0)
+
+eps = 1e-5
+area = 1 + (sample(eps).dx - sample(-eps).dx) / (2 * eps)
+np.testing.assert_allclose(area, sample(0.0).jacobian, atol=1e-9)
+```
+
+The original displaced geometry gave 1.2 while the analytic determinant gave 0.8. Both now give 0.8. In the Fourier tile the temporal phase follows NumPy's inverse transform convention. Its amplitude parameter scales power, so quadrupling it doubles normalised height. The displacement scale applies to each derivative before taking the determinant. Zero wind yields a flat wind-detail spectrum. Independent swell and capillary layers can still be present.
+
+This is a visual model. The renderer approximates inverse displacement in one step. It quantises frequencies to fit a loop, which changes deep-water phase speeds. Changes to displacement and texture drift can change the appearance of earlier seeds. The gallery shows the original release.
+
+## Loop and export checks
+
+Run `python -m pytest -q tests/test_wave_contract.py`. The tests measure derivatives with finite differences, locate known Fourier peaks and compare the final instant **before** a loop boundary to the first frame. Comparing only 0 and the wrapped endpoint misses discontinuities.
+
+A clip has `N = max(1, round(duration * fps))` uniformly spaced phases with the endpoint excluded. The JSON report retains requested size and duration alongside the encoded values. MP4 may add one pixel on the right or bottom. GIF delays are quantised to centiseconds. A successful render replaces the output after encoding completes. Use FFmpeg with libx264 and ffprobe to run the MP4 decoder check.
+
 ## wavefield studio
 
 ```bash
@@ -111,6 +140,21 @@ wavefield studio --port 8765 --open
 ```
 
 Opens a local dark-mode UI (stdlib `http.server`, bound to 127.0.0.1) with a preset picker, sliders for wind, swell, choppiness, sun elevation/azimuth and foam, a seed field, a timeline scrubber with play/pause preview, and PNG / GIF / MP4 export.
+
+## Reusing wave data
+
+`WaterScene` constructs only the Fourier fields needed by the selected
+view. A pond uses its small ripple field. A lagoon uses the larger caustic
+field. Reuse the scene across frames to avoid rebuilding those fields.
+For a custom water query, `field.sample_profile(x, z, t)` returns height,
+`dhdx` and `dhdz` with three inverse Fourier transforms. Use `field.sample`
+for horizontal displacement and the full Jacobian. Requesting full geometry
+after a profile at the same time recomputes the maps.
+
+Run `python -m pytest -q tests/test_spectral_resources.py` to compare the
+two samplers on odd and even grids, confirm field selection and check
+transform counts. Full-resolution image buffers and active wave fields
+still contribute to peak memory during rendering.
 
 ## Development
 
@@ -122,3 +166,18 @@ pytest
 ## License
 
 MIT © 2026 proofgauge
+
+### Check keyboard access and preview sizing
+
+The check verifies form labels and confirms that the preview and controls fit at eight window widths, including 320 px.
+
+Start Studio on the loopback interface. With Node.js, Playwright and its Chromium
+browser installed for testing, run this command in another terminal from the
+repository root, substituting the local URL printed by Studio.
+
+```sh
+node tests/check-studio.cjs http://127.0.0.1:8000/
+```
+
+Set `STUDIO_BROWSER` to `firefox` or `webkit` to run the same test with the
+corresponding installed Playwright browser.

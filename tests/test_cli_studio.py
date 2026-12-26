@@ -148,15 +148,18 @@ def test_studio_server_endpoints():
         assert png[:4] == b"\x89PNG"
         with pytest.raises(urllib.error.HTTPError) as e:
             urllib.request.urlopen(base + "/api/frame?preset=bad")
+        e.value.close()
         assert e.value.code == 400
         with pytest.raises(urllib.error.HTTPError) as e:
             urllib.request.urlopen(base + "/missing")
+        e.value.close()
         assert e.value.code == 404
         req = urllib.request.Request(base + "/api/export", data=json.dumps(
             {"preset": "golden-harbor", "format": "png", "resolution": "96x54"}).encode(),
             headers={"Content-Type": "application/json"}, method="POST")
         resp = urllib.request.urlopen(req)
         assert resp.headers["Content-Type"] == "image/png"
+        resp.close()
     finally:
         server.shutdown()
         server.server_close()

@@ -160,5 +160,5 @@ def build_demo_gif(
         seq = Path(tmp)
         for i, f in enumerate(frames):
             Image.fromarray(np.clip(f + 0.5, 0, 255).astype(np.uint8)).save(seq / f"frame_{i:05d}.png", compress_level=1)
-        _encode_gif(seq, out, fps)
+        _encode_gif(seq, out, fps, len(frames))
     return out
